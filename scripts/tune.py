@@ -31,11 +31,13 @@ Usage:
   pip install optuna
   python scripts/tune.py --arch hybrid --trials 20
   python scripts/tune.py --arch all --trials 20 --epochs 20
+  python scripts/tune.py --arch all --resume    # continue an interrupted search
 """
 
 import argparse
 import json
 import os
+import shutil
 import time
 from pathlib import Path
 
@@ -98,6 +100,8 @@ def main():
     ap.add_argument("--target-fpr", type=float, default=0.03)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--out", default="results/tuning")
+    ap.add_argument("--resume", action="store_true",
+                    help="keep finished trials in <out>/<arch>.db and continue after an interruption")
     args = ap.parse_args()
 
     d = load(args.data)
@@ -109,14 +113,44 @@ def main():
     optuna.logging.set_verbosity(optuna.logging.WARNING)
 
     for arch in (ARCHS if args.arch == "all" else [args.arch]):
+        if args.resume and (out / f"{arch}.json").exists():
+            print(f"[=] {arch}: search already finished, skipped")
+            continue
         t0 = time.time()
-        study = optuna.create_study(direction="maximize",
-                                    sampler=optuna.samplers.TPESampler(seed=args.seed))
-        study.optimize(make_objective(arch, Xs, mask, y, tr, va, args), n_trials=args.trials,
-                       callbacks=[lambda s, t: print(
-                           f"  [{arch}] trial {t.number + 1}/{args.trials}  "
-                           f"recall {t.user_attrs.get('val_recall', 0):.3f}  "
-                           f"fpr {t.user_attrs.get('val_fpr', 0):.3f}  {t.params}")])
+        storage, saved, local = None, out / f"{arch}.db", Path(f"/tmp/optuna_{arch}.db")
+        if args.resume:
+            # the database is kept on local disk while running and copied to <out> after
+            # every trial, so an interrupted search continues where it stopped
+            if saved.exists():
+                shutil.copy(saved, local)
+            elif local.exists():
+                local.unlink()
+            storage = f"sqlite:///{local}"
+        done = 0
+        if storage:
+            try:
+                prev = optuna.load_study(study_name=arch, storage=storage)
+                done = sum(t.state == optuna.trial.TrialState.COMPLETE for t in prev.trials)
+            except KeyError:
+                pass
+        # a resumed search reseeds the sampler so it does not repeat the first trials
+        study = optuna.create_study(direction="maximize", study_name=arch, storage=storage,
+                                    load_if_exists=True,
+                                    sampler=optuna.samplers.TPESampler(seed=args.seed + done))
+        if done:
+            print(f"[>] {arch}: {done} trials already finished, continuing")
+
+        def report(s, t):
+            n = sum(x.state == optuna.trial.TrialState.COMPLETE for x in s.trials)
+            print(f"  [{arch}] trial {n}/{args.trials}  "
+                  f"recall {t.user_attrs.get('val_recall', 0):.3f}  "
+                  f"fpr {t.user_attrs.get('val_fpr', 0):.3f}  {t.params}", flush=True)
+            if storage:
+                shutil.copy(local, saved)
+
+        if args.trials - done > 0:
+            study.optimize(make_objective(arch, Xs, mask, y, tr, va, args),
+                           n_trials=args.trials - done, callbacks=[report])
         b = study.best_trial
         cmd = (f"python scripts/train_model.py --arch {arch} --units {b.params['units']} "
                f"--layers {b.params['layers']} --heads {b.params['heads']} "
@@ -124,9 +158,11 @@ def main():
                f"--batch {b.params['batch']} --dense {' '.join(map(str, HEADS[b.params['dense']]))}")
         res = {"arch": arch, "trials": args.trials, "best_params": b.params,
                "best_validation": b.user_attrs, "command": cmd,
-               "minutes": round((time.time() - t0) / 60, 1),
+               "minutes": round(sum(t.duration.total_seconds() for t in study.trials
+                                    if t.state == optuna.trial.TrialState.COMPLETE) / 60, 1),
                "all_trials": [{"params": t.params, **t.user_attrs, "value": t.value}
-                              for t in study.trials]}
+                              for t in study.trials
+                              if t.state == optuna.trial.TrialState.COMPLETE]}
         (out / f"{arch}.json").write_text(json.dumps(res, indent=2))
         print(f"\n[✓] {arch}: best validation recall {b.user_attrs['val_recall']:.3f} "
               f"at FPR {b.user_attrs['val_fpr']:.3f}  ({res['minutes']} min)")

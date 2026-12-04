@@ -105,6 +105,14 @@ def run_one(name, d, args):
     thr = calibrate(y[va], s_va, args.target_fpr)
     val_m, test_m = metrics(y[va], s_va, thr), metrics(y[te], s_te, thr)
     ci = bootstrap(y[te], s_te, thr)
+    drift = None
+    if args.drift_d is not None:                     # chains crawled after the freeze
+        D = args.drift_d
+        Xd, Ld = D["X"], D["lengths"].astype(int)
+        Zd = summarise(Xd, Ld) if args.view == "chain" else landing_only(Xd, Ld)
+        s_dr = score(model, sc.transform(Zd).astype(np.float32))
+        yd = D["y"].astype(int)
+        drift = (yd, s_dr, metrics(yd, s_dr, thr), bootstrap(yd, s_dr, thr))
     diag = {}
     for s_name in sorted(set(src[te])):
         i = src[te] == s_name
@@ -119,11 +127,17 @@ def run_one(name, d, args):
     out = Path(args.out) / run
     out.mkdir(parents=True, exist_ok=True)
     np.savez(out / "test_scores.npz", y=y[te], s=s_te, seed_id=d["seed_id"][te], source=src[te])
-    report = {"run": run, "arch": label, "args": vars(args),
+    report = {"run": run, "arch": label, "args": {k: v for k, v in vars(args).items() if k != "drift_d"},
               "n": {"train": len(fit_idx), "val": len(va), "test": len(te)},
               "threshold": float(thr), "validation": val_m, "test": test_m, "test_ci95": ci,
               "diagnostics": diag, "train_seconds": round(secs, 1),
               "created_utc": datetime.now(timezone.utc).isoformat()}
+    if drift is not None:
+        yd, s_dr, dm, dci = drift
+        np.savez(out / "drift_scores.npz", y=yd, s=s_dr, seed_id=args.drift_d["seed_id"],
+                 source=args.drift_d["source"])
+        (out / "drift_report.json").write_text(json.dumps(
+            {"run": run, "threshold": float(thr), "drift": dm, "drift_ci95": dci}, indent=2))
     (out / "report.json").write_text(json.dumps(report, indent=2))
 
     print(f"\n=== {run} === (trained on {len(fit_idx):,} chains in {secs:.0f} s)")
@@ -134,6 +148,9 @@ def run_one(name, d, args):
           f"TP={test_m['tp']} FP={test_m['fp']} TN={test_m['tn']} FN={test_m['fn']}")
     for k, v in diag.items():
         print(f"  {k:<28} {v:.4f}")
+    if drift is not None:
+        dm = drift[2]
+        print(f"  drift fpr {dm['fpr']:.4f}  recall {dm['recall']:.4f}  f1 {dm['f1']:.4f}  auc {dm['auc']:.4f}")
     return report
 
 
@@ -148,9 +165,11 @@ def main():
     ap.add_argument("--svm-max-train", type=int, default=15000)
     ap.add_argument("--out", default="results")
     ap.add_argument("--tag", default="trial")
+    ap.add_argument("--drift", default=None, help="also score this drift dataset (chains after the freeze)")
     args = ap.parse_args()
 
     d = dict(np.load(args.data, allow_pickle=False))
+    args.drift_d = dict(np.load(args.drift, allow_pickle=False)) if args.drift else None
     print(f"[*] {len(d['y']):,} chains from {args.data}")
     for name in (["rf", "gb", "svm"] if args.model == "all" else [args.model]):
         run_one(name, d, args)

@@ -9,3 +9,11 @@ data/labels/
 results/
 __pycache__/
 data/dataset/
+
+data/
+review/
+*.zip
+logs_*.txt
+scripts/VS Code project folder/
+check_jsonl.py
+fix_jsonl.py

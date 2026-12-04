@@ -172,6 +172,7 @@ def build_alhassan2024(T, F, units=64, dropout=0.3):
 # ─── run ─────────────────────────────────────────────────────────────────────
 
 def run_one(name, d, names, args):
+    DR = args.drift_d
     X, L, y, src = d["X"], d["lengths"].astype(int), d["y"].astype(int), d["source"]
     N, T, F = X.shape
     tr, va, te = temporal_split(N, src)
@@ -191,12 +192,25 @@ def run_one(name, d, names, args):
             model = build_asiri2024(C.shape[1])
             inputs = lambda i: [U[i], C[i]]
         label = f"{name}_{args.url}"
+        if DR is not None:
+            Ud = encode_urls(DR["seed_url"] if args.url == "seed" else DR["landing_url"])
+            if name == "do2025":
+                drift_in = Ud
+            else:
+                Cd = landing_content(DR["X"], DR["lengths"].astype(int), names)
+                drift_in = [Ud, ((Cd - mu) / sd).astype(np.float32)]
     else:
-        Xs, mask, _, _ = standardise(X, L, tr)
+        Xs, mask, mu, sd = standardise(X, L, tr)
         model = {"zhao2023": build_zhao2023, "wang2023": build_wang2023,
                  "alhassan2024": build_alhassan2024}[name](T, F)
         inputs = lambda i: [Xs[i], mask[i]]
         label = name
+        if DR is not None:
+            Ld = DR["lengths"].astype(int)
+            md = np.arange(T)[None, :] < Ld[:, None]
+            Xd = (DR["X"] - mu) / sd
+            Xd[~md] = 0.0
+            drift_in = [Xd.astype(np.float32), md]
 
     model.compile(optimizer=keras.optimizers.Adam(args.lr), loss="binary_crossentropy",
                   metrics=[keras.metrics.AUC(name="auc")])
@@ -228,7 +242,16 @@ def run_one(name, d, names, args):
     out = Path(args.out) / run
     out.mkdir(parents=True, exist_ok=True)
     np.savez(out / "test_scores.npz", y=y[te], s=s_te, seed_id=d["seed_id"][te], source=src[te])
-    report = {"run": run, "arch": label, "args": vars(args), "params": int(model.count_params()),
+    if DR is not None:                               # chains crawled after the freeze
+        yd = DR["y"].astype(int)
+        s_dr = model.predict(drift_in, batch_size=512, verbose=0).ravel()
+        dm = metrics(yd, s_dr, thr)
+        np.savez(out / "drift_scores.npz", y=yd, s=s_dr, seed_id=DR["seed_id"], source=DR["source"])
+        (out / "drift_report.json").write_text(json.dumps(
+            {"run": run, "threshold": float(thr), "drift": dm, "drift_ci95": bootstrap(yd, s_dr, thr)},
+            indent=2))
+        print(f"  drift fpr {dm['fpr']:.4f}  recall {dm['recall']:.4f}  f1 {dm['f1']:.4f}  auc {dm['auc']:.4f}")
+    report = {"run": run, "arch": label, "args": {k: v for k, v in vars(args).items() if k != "drift_d"}, "params": int(model.count_params()),
               "n": {"train": len(tr), "val": len(va), "test": len(te)}, "threshold": float(thr),
               "validation": val_m, "test": test_m, "test_ci95": ci, "diagnostics": diag,
               "epochs_run": len(hist.history["loss"]), "train_seconds": round(secs, 1),
@@ -256,10 +279,12 @@ def main():
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--out", default="results")
     ap.add_argument("--tag", default="trial")
+    ap.add_argument("--drift", default=None, help="also score this drift dataset (chains after the freeze)")
     args = ap.parse_args()
 
     keras.utils.set_random_seed(args.seed)
     d = dict(np.load(args.data, allow_pickle=False))
+    args.drift_d = dict(np.load(args.drift, allow_pickle=False)) if args.drift else None
     names = json.load(open(Path(args.data).parent / "features.json"))["names"]
     todo = (["do2025", "asiri2024", "zhao2023", "wang2023", "alhassan2024"]
             if args.model == "all" else [args.model])
